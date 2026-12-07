@@ -6,7 +6,7 @@
 **Generate unit tests, record and replay API calls with mocks, run test suites, check coverage, and see a local dashboard — in Antigravity. Multi-model test generation, stability checks, and CI workflow included.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-aitestnova.aitestnova-0d9488?style=for-the-badge)](https://open-vsx.org/extension/aitestnova/aitestnova)
-[![Version](https://img.shields.io/badge/Version-v0.4.4-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/AITestNova)
+[![Version](https://img.shields.io/badge/Version-v0.4.5-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/AITestNova)
 [![Downloads](https://img.shields.io/badge/Downloads-362-10b981?style=for-the-badge)](https://open-vsx.org/extension/aitestnova/aitestnova)
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=for-the-badge)](LICENSE)
 
@@ -24,7 +24,7 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.aitestnova` (this build) — live on Open VSX as `aitestnova.aitestnova` |
-| **Version** | 0.4.4 |
+| **Version** | 0.4.5 |
 | **Downloads** | 362 on Open VSX (4 Nov 2026) |
 | **Editor** | Antigravity |
 | **Models** | Template (no model), local Ollama, or OpenAI-compatible — your choice |
@@ -35,7 +35,7 @@
 
 ## ⬇️ Install in Antigravity
 
-1. Extensions → … → Install from VSIX → choose `aitestnova-antigravity-0.4.4.vsix`
+1. Extensions → … → Install from VSIX → choose `aitestnova-antigravity-0.4.5.vsix`
 2. Reload Antigravity, then click the AITestNova icon in the activity bar.
 3. Open a code file and click “AITestNova: Generate test” above a function, or open the Record & Replay tab.
 
@@ -172,6 +172,13 @@ This release makes every feature handle real-world code instead of only the happ
 - **Honest failures:** an unknown stack no longer gets a guessed `npm test` command — mutation and unit stability ask you to set `aitestnova.testCommand` instead; a broken coverage file is reported as broken, not as "no coverage file"; a failed export reports its error instead of failing silently; an imported test with a bad method, missing URL, or non-numeric status is skipped and counted.
 
 Still honestly not covered: the parser is pattern-based, not a full AST, so deeply unusual syntax (macros, exotic decorators, heavily nested generics) can still be missed — in that case generation says "no functions found" rather than inventing one. Mutation is operator-only; it does not delete statements or swap return values. Everything else from earlier versions (no eBPF capture, no cloud dashboard) still applies.
+
+## What's new in 0.4.5
+
+- **Regression test from a bug:** "AITestNova: Generate Regression Test from a Bug" takes an error or stack trace (select it, or paste it when asked) and writes a test that reproduces it — V8, Python traceback, Java and Go formats, with the input derived from the error itself (undefined for a null read, 0 for a division by zero, an empty list for an index error). The test passes while the bug is present and fails after the fix, and the comment in the test says so: after the fix, change the assertion to the correct behaviour. When the input cannot be worked out from the trace, the test is a skeleton with a TODO, never a guessed input.
+- **Test quality check:** the Health tab has a new "Check test quality" button (and a Command Palette command). It reads the open test file and names the weak tests — empty, no assertion, asserting a constant against itself, only logging, duplicates, slow waits — with a score out of 100 and a grade. Nothing is changed or deleted; the report says which tests to fix first.
+- **Snapshot tests:** "AITestNova: Generate Snapshot Test" writes a test that saves the function's result as a golden file on the first run and fails when the output drifts. Jest and Vitest use their built-in `toMatchSnapshot()` (`jest -u` / `vitest -u` to update); node:test, Mocha and Python compare against `__snapshots__/<test>.<fn>.snap.json`, updated with `UPDATE_SNAPSHOTS=1` — there is also an "Update snapshots" command that re-runs your tests with that variable set. A function with side effects or no return value gets no snapshot test, and the command says why.
+- **Run only the tests your change affects:** "AITestNova: Run Only Affected Tests" reads `git status`, finds the test file for each changed source file — by naming convention first, then by scanning test files for an import of the changed module — and runs only those tests, in the form that runner accepts (`npm test --`, pytest files, `go test` package paths, `-Dtest`, `--filter`). Changed files with no test are named, not hidden, and a runner that takes no file arguments runs the full suite and says so.
 
 ## What's new in 0.4.4
 

@@ -39,7 +39,12 @@
     "onCommand:aitestnova.fixFailingTest",
     "onCommand:aitestnova.generateFromOpenApi",
     "onCommand:aitestnova.generatePropertyTests",
-    "onCommand:aitestnova.showPerFileCoverage"
+    "onCommand:aitestnova.showPerFileCoverage",
+    "onCommand:aitestnova.generateRegressionTest",
+    "onCommand:aitestnova.generateSnapshotTest",
+    "onCommand:aitestnova.updateSnapshots",
+    "onCommand:aitestnova.runAffectedTests",
+    "onCommand:aitestnova.checkTestQuality"
   ],
   "author": "NitinKumar Hiremath",
   "categories": [
@@ -167,6 +172,26 @@
       {
         "command": "aitestnova.showPerFileCoverage",
         "title": "AITestNova: Show Coverage Per File"
+      },
+      {
+        "command": "aitestnova.generateRegressionTest",
+        "title": "AITestNova: Generate Regression Test from a Bug"
+      },
+      {
+        "command": "aitestnova.generateSnapshotTest",
+        "title": "AITestNova: Generate Snapshot Test"
+      },
+      {
+        "command": "aitestnova.updateSnapshots",
+        "title": "AITestNova: Update Snapshots"
+      },
+      {
+        "command": "aitestnova.runAffectedTests",
+        "title": "AITestNova: Run Only Affected Tests"
+      },
+      {
+        "command": "aitestnova.checkTestQuality",
+        "title": "AITestNova: Check Test Quality"
       }
     ],
     "configuration": {
@@ -300,5 +325,5 @@
     "compile": "tsc -p ./",
     "package": "vsce package"
   },
-  "version": "0.4.4"
+  "version": "0.4.5"
 }

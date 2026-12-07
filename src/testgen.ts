@@ -1400,6 +1400,12 @@ function sampleValueForRaw(raw: string, language: string): string {
   return named;
 }
 
+// Shared by the 0.4.5 generators (regression, snapshot): one
+// name/type-aware sample argument for a raw parameter.
+export function sampleArgForParam(raw: string, language: string): string {
+  return sampleValueForRaw(raw, language);
+}
+
 export function testFileName(sourceFile: string, language: string): string {
   const base = sourceFile.replace(/\.[^.]+$/, '');
   if (language === 'python') { return `test_${base.split('/').pop()}.py`; }

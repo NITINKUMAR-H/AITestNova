@@ -12,6 +12,10 @@ import { applyMutant, generateMutants, Mutant, mutationScore } from './mutation'
 import { flakyTestIds, FlakyStat, formatFlakyExplanation, quarantineSuiteName, recordFlakyStats, trendLines } from './flaky';
 import { buildFixTestPrompt, parseTestFailure, suggestTestFix } from './fixtest';
 import { generateOpenApiTests, parseOpenApiSpec } from './openapi';
+import { buildRegressionPrompt, generateRegressionTest, parseStackTrace } from './regress';
+import { detectTestSmells, formatQualityReport, scoreTestQuality } from './quality';
+import { generateSnapshotTest, snapshotTestBlockers } from './snapshot';
+import { buildAffectedTestCommand, mapChangedToTests, parseGitChangedFiles } from './affected';
 import { escapeHtml } from './textutil';
 
 interface State { recorded: RecordedTest[]; extraPrompt: string; baselineCoverage?: number; lastCoverage?: number; lastReplay?: { pass: number; total: number; at: string }; normalizeVolatile?: boolean; suites?: ApiSuite[]; replayHistory?: { at: string; pass: number; total: number }[]; coverageHistory?: { at: string; value: number; rel: string }[]; stabilityHistory?: { at: string; pass: number; total: number }[]; testSnapshots?: TestSnapshot[]; flakyStats?: Record<string, FlakyStat>; quarantinedIds?: string[]; mutationHistory?: { at: string; file: string; score: number | null; killed: number; survived: number; unknown: number }[]; survivedMutants?: { file: string; mutants: Mutant[]; at: string }[]; }
@@ -311,6 +315,23 @@ class AITestNovaProvider implements vscode.WebviewViewProvider {
     }
     this.healthText('Coverage per file: no coverage file found.\nRun your tests with coverage first — e.g. jest --coverage, go test -coverprofile=coverage/coverage.out, pytest --cov --cov-report=json:coverage/coverage.json, a JaCoCo report, or dotnet test with XPlat Code Coverage — AITestNova reads the file your runner writes, it does not measure coverage itself.');
   }
+  // Test quality check (0.4.5): the active file should be a test
+  // file (its name looks like one, or it contains test markers).
+  // The report goes to the Health tab like the other health checks —
+  // a score, a grade, and each weak test named with its line and
+  // what is wrong with it. Nothing is changed, nothing is deleted.
+  private async checkTestQuality(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) { this.healthText('Test quality: open a test file first.'); return; }
+    const doc = editor.document;
+    const lang = languageFromFile(doc.fileName);
+    const text = doc.getText();
+    const looksLikeTest = /(^|\/)(test_|__tests__\/|.*\.(test|spec)\.)/.test(doc.fileName) || /Test\.(java|kt|cs|php)$/.test(doc.fileName) || /_test\.(go|rb|c|cpp|rs)$/.test(doc.fileName) || /Tests\.(cs|swift)$/.test(doc.fileName) || /\b(test|it)\s*\(/.test(text) || /def test_/.test(text);
+    if (!looksLikeTest) { this.healthText('Test quality: open a test file first — this file does not look like one (no test_ / .test. / .spec. name, no test markers).'); return; }
+    const { tests, smells } = detectTestSmells(text, lang);
+    const score = scoreTestQuality(tests, smells);
+    this.healthText(formatQualityReport(path.basename(doc.fileName), tests, smells, score));
+  }
   private async save(): Promise<void> { await this.context.globalState.update('aitestnova.state', this.state); }
   private parseHeaders(text: string): { key: string; value: string }[] {
     return String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => { const i = l.indexOf(':'); return i > 0 ? { key: l.slice(0, i).trim(), value: l.slice(i + 1).trim() } : { key: l, value: '' }; });
@@ -327,6 +348,11 @@ class AITestNovaProvider implements vscode.WebviewViewProvider {
     if (m.type === 'fixFailing') { await fixFailingTest(); return; }
     if (m.type === 'openApi') { await generateFromOpenApi(); return; }
     if (m.type === 'generateProperty') { await generatePropertyForFunctionAtCursor(); return; }
+    if (m.type === 'generateRegression') { await generateRegressionTestFromBug(); return; }
+    if (m.type === 'generateSnapshot') { await generateSnapshotForFunctionAtCursor(); return; }
+    if (m.type === 'updateSnapshots') { await updateSnapshots(); return; }
+    if (m.type === 'testQuality') { await this.checkTestQuality(); return; }
+    if (m.type === 'runAffected') { await runAffectedTests(); return; }
     if (m.type === 'addCI') { await addCIWorkflow(); return; }
     if (m.type === 'mutation') { await this.runMutation(); return; }
     if (m.type === 'trends') { this.showTrends(); return; }
@@ -696,6 +722,148 @@ async function generatePropertyForFunctionAtCursor(): Promise<void> {
   vscode.window.showInformationMessage(`AITestNova: property-based tests for ${fn.name} ready — review them, then save. ${lang === 'python' ? 'They need hypothesis (pip install hypothesis).' : 'They need fast-check (npm install -D fast-check).'}`);
 }
 
+// ---- Regression test from a bug (0.4.5) ----
+// The error comes from the selected text when the user selected
+// it, otherwise from an input box. AI first (the configured
+// provider/models, best wins) with the regression prompt, then the
+// template reproduction test. The test opens for review, never
+// written over the test file by itself.
+async function generateRegressionTestFromBug(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) { vscode.window.showWarningMessage('AITestNova: open the code file with the buggy function first, and put the cursor on that function.'); return; }
+  const doc = editor.document; const lang = languageFromFile(doc.fileName);
+  if (lang === 'unknown') { vscode.window.showWarningMessage('AITestNova: this file type is not supported yet. Supported: JavaScript/TypeScript, Python, Java, Go, C, C++, C#, Rust, Ruby, PHP, Kotlin, Swift, Svelte.'); return; }
+  const selected = editor.selection.isEmpty ? '' : doc.getText(editor.selection);
+  const traceText = selected || await vscode.window.showInputBox({ prompt: 'Paste the error or stack trace', placeHolder: 'TypeError: Cannot read properties of undefined (reading \'name\')', ignoreFocusOut: true });
+  if (!traceText) { return; }
+  const info = parseStackTrace(traceText);
+  if (!info) {
+    vscode.window.showWarningMessage('AITestNova: I could not recognise an error in that text. Paste the error line (e.g. "TypeError: ...") or the full stack trace.');
+    return;
+  }
+  const fns = parseFunctions(doc.getText(), lang);
+  if (!fns.length) { vscode.window.showWarningMessage('AITestNova: no functions found in this file.'); return; }
+  const line = editor.selection.active.line;
+  const fn = [...fns].sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line))[0];
+  const fnCode = doc.getText().split('\n').slice(fn.line, fn.line + 40).join('\n');
+  const ai = extContext ? await tryAIMulti(extContext, fnCode, doc.fileName, buildRegressionPrompt(fnCode, info)) : null;
+  if (ai && 'failed' in ai) { vscode.window.showWarningMessage(`AITestNova: AI generation failed — ${ai.errors[0]}${ai.errors.length > 1 ? ` (+${ai.errors.length - 1} more)` : ''} Used the template instead.`); }
+  const content = ai && 'content' in ai ? ai.content : generateRegressionTest(fn, info, doc.fileName, lang, resolveTestFramework());
+  await openGenerated(content, testFileName(doc.fileName, lang));
+  await recordSnapshots(doc, [fn]);
+  vscode.window.showInformationMessage(ai && 'content' in ai ? `AITestNova: regression test for ${fn.name} ready — best of ${ai.tried.length} model(s): ${ai.model}. It reproduces ${info.errorType ?? 'the error'}; review it, then save it.` : `AITestNova: regression test for ${fn.name} ready — it reproduces ${info.errorType ?? 'the error'} while the bug is present. Review it, then save it.`);
+}
+
+// ---- Snapshot tests (0.4.5) ----
+async function generateSnapshotForFunctionAtCursor(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) { vscode.window.showWarningMessage('AITestNova: open a code file first.'); return; }
+  const doc = editor.document; const lang = languageFromFile(doc.fileName);
+  if (lang === 'unknown') { vscode.window.showWarningMessage('AITestNova: this file type is not supported yet. Supported: JavaScript/TypeScript, Python, Java, Go, C, C++, C#, Rust, Ruby, PHP, Kotlin, Swift, Svelte.'); return; }
+  const fns = parseFunctions(doc.getText(), lang);
+  if (!fns.length) { vscode.window.showWarningMessage('AITestNova: no functions found in this file.'); return; }
+  const line = editor.selection.active.line;
+  const fn = [...fns].sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line))[0];
+  const blockers = snapshotTestBlockers(fn, doc.getText(), lang);
+  if (blockers.length) {
+    vscode.window.showInformationMessage(`AITestNova: no snapshot test for ${fn.name} — ${blockers.join(' ')}`);
+    return;
+  }
+  const content = generateSnapshotTest(fn, doc.fileName, lang, resolveTestFramework());
+  await openGenerated(content, testFileName(doc.fileName, lang));
+  await recordSnapshots(doc, [fn]);
+  const fw = resolveTestFramework();
+  vscode.window.showInformationMessage(`AITestNova: snapshot test for ${fn.name} ready — the first run saves the golden snapshot. ${fw === 'jest' ? 'Update it with jest -u.' : fw === 'vitest' ? 'Update it with vitest run -u.' : 'Update it by re-running with UPDATE_SNAPSHOTS=1.'} Review it, then save it.`);
+}
+
+// Re-run the test command with UPDATE_SNAPSHOTS=1 so the snapshot
+// tests rewrite their golden files instead of comparing. Only the
+// snapshot tests act on the variable — every other test runs
+// exactly as before.
+async function updateSnapshots(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!folder) { vscode.window.showWarningMessage('AITestNova: open a workspace folder first.'); return; }
+  const cmd = await detectTestCommand(folder);
+  if (!cmd) { vscode.window.showWarningMessage('AITestNova: no test command detected for this folder and none is set. Set one in Settings → AITestNova: Test Command, then re-run.'); return; }
+  const out = vscode.window.createOutputChannel('AITestNova Update Snapshots');
+  out.show();
+  out.appendLine(`Running: ${cmd} (with UPDATE_SNAPSHOTS=1)`);
+  try {
+    await execAsync(cmd, { cwd: folder, timeout: 120000, env: { ...process.env, UPDATE_SNAPSHOTS: '1' } });
+    out.appendLine('Done — snapshots updated. Re-run your tests normally to check the new snapshots pass.');
+    vscode.window.showInformationMessage('AITestNova: snapshots updated. Re-run your tests normally to check them.');
+  } catch (e) {
+    const err = e as { stdout?: string; stderr?: string; message?: string };
+    out.appendLine(`The test run failed while updating snapshots:\n${err.stdout ?? ''}\n${err.stderr ?? ''}\n${err.message ?? ''}`.slice(0, 4000));
+    vscode.window.showWarningMessage('AITestNova: the test run failed while updating snapshots — see the "AITestNova Update Snapshots" channel. The golden files may be partly updated.');
+  }
+}
+
+// ---- Run only the tests your change affects (0.4.5) ----
+// git status gives the changed files, mapChangedToTests finds
+// their tests, and the command runs in the form that runner
+// accepts. Everything is reported in the output channel: which
+// tests ran, which changed files had no test, and — when the
+// runner takes no file arguments AITestNova knows — that the full
+// suite ran instead, so the result is never dressed up as scoped
+// when it was not.
+async function runAffectedTests(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!folder) { vscode.window.showWarningMessage('AITestNova: open a workspace folder first.'); return; }
+  const out = vscode.window.createOutputChannel('AITestNova Affected Tests');
+  out.show();
+  let status: string;
+  try {
+    const res = await execAsync('git status --porcelain', { cwd: folder, timeout: 30000 });
+    status = res.stdout as string;
+  } catch (e) {
+    vscode.window.showWarningMessage(`AITestNova: could not read git status in this folder — ${e instanceof Error ? e.message.split('\n')[0] : String(e)} (is this a git repo?)`);
+    return;
+  }
+  const changed = parseGitChangedFiles(status);
+  if (!changed.length) {
+    vscode.window.showInformationMessage('AITestNova: nothing changed in git — no affected tests to run.');
+    return;
+  }
+  const found = await Promise.all([
+    vscode.workspace.findFiles('**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/test_*.py', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/*Test.{java,kt,php}', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/*_test.{go,rb}', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/*Tests.{cs,swift}', '**/node_modules/**', 200),
+  ]);
+  const knownTests = [...new Set(found.flat().map((u) => path.relative(folder, u.fsPath)))];
+  const mapping = mapChangedToTests(
+    changed,
+    () => knownTests,
+    (p) => fs.existsSync(path.join(folder, p)),
+    (p) => fs.readFileSync(path.join(folder, p), 'utf8'),
+    (p) => languageFromFile(p),
+  );
+  if (!mapping.testFiles.length) {
+    out.appendLine(`Changed files (${changed.length}):\n- ${changed.join('\n- ')}\n\nNo test files found for any of them.${mapping.unmatched.length ? `\n\nFiles with no test: ${mapping.unmatched.join(', ')}` : ''}`);
+    vscode.window.showInformationMessage(`AITestNova: ${changed.length} file(s) changed, but no test file was found for any of them. See the "AITestNova Affected Tests" channel.`);
+    return;
+  }
+  const cmd = await detectTestCommand(folder);
+  if (!cmd) { vscode.window.showWarningMessage('AITestNova: no test command detected for this folder and none is set. Set one in Settings → AITestNova: Test Command, then re-run.'); return; }
+  const scoped = buildAffectedTestCommand(cmd, mapping.testFiles);
+  const runCmd = scoped ? scoped.command : cmd;
+  out.appendLine(`Changed files (${changed.length}): ${changed.join(', ')}`);
+  out.appendLine(`Affected tests (${mapping.testFiles.length}): ${mapping.testFiles.join(', ')}`);
+  if (mapping.unmatched.length) { out.appendLine(`No test found for: ${mapping.unmatched.join(', ')} — add a test for these files, or they will never be covered by this command.`); }
+  out.appendLine(`\nRunning: ${runCmd}${scoped ? ` (${scoped.note})` : ' — the test command takes no file arguments AITestNova knows, so the full suite ran instead.'}`);
+  try {
+    await execAsync(runCmd, { cwd: folder, timeout: 120000 });
+    out.appendLine('\nAffected tests: PASS');
+    vscode.window.showInformationMessage(`AITestNova: affected tests passed (${mapping.testFiles.length} file(s)).${mapping.unmatched.length ? ` ${mapping.unmatched.length} changed file(s) had no test.` : ''}`);
+  } catch (e) {
+    const err = e as { stdout?: string; stderr?: string; message?: string };
+    out.appendLine(`\nAffected tests: FAIL\n${err.stdout ?? ''}\n${err.stderr ?? ''}`.slice(0, 4000));
+    vscode.window.showWarningMessage('AITestNova: affected tests failed — see the "AITestNova Affected Tests" channel.');
+  }
+}
+
 // ---- Targeted test generation (0.4.1) ----
 // Both commands use the same write path as the existing generation:
 // openGenerated() previews the test and saveGeneratedToTestFile()
@@ -926,6 +1094,11 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('aitestnova.fixFailingTest', fixFailingTest),
     vscode.commands.registerCommand('aitestnova.generateFromOpenApi', generateFromOpenApi),
     vscode.commands.registerCommand('aitestnova.generatePropertyTests', generatePropertyForFunctionAtCursor),
+    vscode.commands.registerCommand('aitestnova.generateRegressionTest', generateRegressionTestFromBug),
+    vscode.commands.registerCommand('aitestnova.generateSnapshotTest', generateSnapshotForFunctionAtCursor),
+    vscode.commands.registerCommand('aitestnova.updateSnapshots', updateSnapshots),
+    vscode.commands.registerCommand('aitestnova.runAffectedTests', runAffectedTests),
+    vscode.commands.registerCommand('aitestnova.checkTestQuality', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'testQuality' }); }),
     vscode.commands.registerCommand('aitestnova.showPerFileCoverage', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'perFileCoverage' }); }),
     vscode.commands.registerCommand('aitestnova.importTests', importTests),
     vscode.commands.registerCommand('aitestnova.exportTests', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); }),
