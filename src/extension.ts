@@ -1,12 +1,15 @@
 import * as fs from 'fs';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { buildMutantKillPrompt, buildUncoveredLinesPrompt, coverageDelta, detectTestFramework, findFunctionAtLine, formatUncoveredLines, generateCypressTests, generatePlaywrightTests, generatePropertyTests, generateTestFor, generateTestsForFile, generateTestsFromSpec, languageFromFile, parseCoberturaXml, parseCoveragePyJson, parseCoverageXml, parseExpressRoutes, parseFastifyRoutes, parseFunctions, parseGoCoverPerFile, parseGoCoverprofile, parseGoCoverUncovered, parseIstanbulCoverage, parseJacocoXml, parseJestCoverageJson, pickBestCandidate, propertyTestBlockers, testFileName } from './testgen';
 import { ApiSuite, dedupRecorded, newId, recordedTestsToYaml, replayTest, sendRequest, stabilityCheck, RecordedTest, ReplayResult } from './record';
-import { detectStack, generateCIWorkflow } from './ci';
+import { COVERAGE_BASELINE_PATH, coverageBaselineFile, detectStack, generateCIWorkflow } from './ci';
+import { buildGitDiffPrompt, isTestFilePath, parseUnifiedDiff, planDiffFile, ChangedFile } from './gitdiff';
+import { generateHtmlReport, reportFileName } from './report';
 import { checkSnapshots, heuristicCheck, TestSnapshot } from './stale';
 import { applyMutant, generateMutants, Mutant, mutationScore } from './mutation';
 import { flakyTestIds, FlakyStat, formatFlakyExplanation, quarantineSuiteName, recordFlakyStats, trendLines } from './flaky';
@@ -332,6 +335,57 @@ class AITestNovaProvider implements vscode.WebviewViewProvider {
     const score = scoreTestQuality(tests, smells);
     this.healthText(formatQualityReport(path.basename(doc.fileName), tests, smells, score));
   }
+  // The CI coverage gate reads the baseline from the repo, so setting
+  // a baseline also writes .aitestnova/coverage-baseline.json at the
+  // git root (or workspace root when there is no repo). Returns the
+  // repo-relative path, or null when the file could not be written —
+  // the baseline still lives in editor state either way.
+  private async writeCoverageBaseline(folder: string, value: number): Promise<string | null> {
+    try {
+      let root = folder;
+      try {
+        const res = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: folder, timeout: 15000 });
+        root = String(res.stdout).trim() || folder;
+      } catch { /* not a git repo — workspace root it is */ }
+      const target = path.join(root, COVERAGE_BASELINE_PATH);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, coverageBaselineFile(value));
+      return COVERAGE_BASELINE_PATH;
+    } catch { return null; }
+  }
+  // Shareable HTML report (0.4.6): one self-contained file from the
+  // locally recorded data. Headers and bodies never go in — see
+  // report.ts. The user picks where it lands.
+  private async exportHtmlReport(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const picked = await vscode.window.showSaveDialog({
+      defaultUri: folder ? vscode.Uri.file(path.join(folder, reportFileName())) : undefined,
+      filters: { 'HTML report': ['html'] },
+      saveLabel: 'Export report',
+    });
+    if (!picked) { return; }
+    const html = generateHtmlReport({
+      generatedAt: new Date().toISOString(),
+      workspaceName: folder ? path.basename(folder) : undefined,
+      version: String((this.context.extension.packageJSON as { version?: string }).version ?? ''),
+      recorded: this.state.recorded.map((r) => ({ name: r.name, method: r.method, url: r.url, expectedStatus: r.expectedStatus, recordedAt: r.recordedAt })),
+      suites: (this.state.suites ?? []).map((s) => ({ name: s.name, testCount: s.testIds.length })),
+      lastReplay: this.state.lastReplay,
+      replayHistory: this.state.replayHistory ?? [],
+      lastCoverage: this.state.lastCoverage,
+      baselineCoverage: this.state.baselineCoverage,
+      coverageHistory: this.state.coverageHistory ?? [],
+      stabilityHistory: this.state.stabilityHistory ?? [],
+      flaky: Object.entries(this.state.flakyStats ?? {}).filter(([, s]) => s.fails > 0)
+        .map(([id, s]) => ({ name: this.state.recorded.find((r) => r.id === id)?.name ?? id, runs: s.runs, fails: s.fails, lastFail: s.lastFail })),
+      quarantined: (this.state.quarantinedIds ?? []).map((id) => this.state.recorded.find((r) => r.id === id)?.name ?? id),
+      mutationHistory: this.state.mutationHistory ?? [],
+    });
+    try { fs.writeFileSync(picked.fsPath, html); }
+    catch (e) { vscode.window.showErrorMessage(`AITestNova: could not write the report — ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`); return; }
+    const choice = await vscode.window.showInformationMessage(`AITestNova: HTML report exported to ${picked.fsPath}. It is one self-contained file — share it as-is. Recorded headers and bodies are not in it.`, 'Open report');
+    if (choice === 'Open report') { await vscode.env.openExternal(picked); }
+  }
   private async save(): Promise<void> { await this.context.globalState.update('aitestnova.state', this.state); }
   private parseHeaders(text: string): { key: string; value: string }[] {
     return String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => { const i = l.indexOf(':'); return i > 0 ? { key: l.slice(0, i).trim(), value: l.slice(i + 1).trim() } : { key: l, value: '' }; });
@@ -353,6 +407,8 @@ class AITestNovaProvider implements vscode.WebviewViewProvider {
     if (m.type === 'updateSnapshots') { await updateSnapshots(); return; }
     if (m.type === 'testQuality') { await this.checkTestQuality(); return; }
     if (m.type === 'runAffected') { await runAffectedTests(); return; }
+    if (m.type === 'generateFromGitDiff') { await generateTestsFromGitDiff(); return; }
+    if (m.type === 'exportHtmlReport') { await this.exportHtmlReport(); return; }
     if (m.type === 'addCI') { await addCIWorkflow(); return; }
     if (m.type === 'mutation') { await this.runMutation(); return; }
     if (m.type === 'trends') { this.showTrends(); return; }
@@ -427,9 +483,9 @@ class AITestNovaProvider implements vscode.WebviewViewProvider {
       if ('error' in found) { this.post('covResult', { text: `Coverage file ${found.rel} was found but could not be read (${found.error}). Re-run your tests with coverage to regenerate it — AITestNova will not invent a number from a broken file.` }); return; }
       this.state.lastCoverage = found.value;
       this.state.coverageHistory = [...(this.state.coverageHistory ?? []), { at: new Date().toISOString(), value: found.value, rel: found.rel }].slice(-20); await this.save();
-      if (m.type === 'coverageBaseline') { this.state.baselineCoverage = found.value; await this.save(); this.post('covResult', { text: `Baseline set: ${found.value}% from ${found.rel}. Generate or change tests, re-run with coverage, then check the delta.` }); return; }
+      if (m.type === 'coverageBaseline') { this.state.baselineCoverage = found.value; await this.save(); const saved = await this.writeCoverageBaseline(folder, found.value); this.post('covResult', { text: `Baseline set: ${found.value}% from ${found.rel}.${saved ? ` Saved to ${saved} — commit that file so the CI coverage gate can read it.` : ' (Could not write the baseline file for CI; the baseline is still saved in the editor.)'} Generate or change tests, re-run with coverage, then check the delta.` }); return; }
       if (m.type === 'coverageDelta') {
-        if (this.state.baselineCoverage === undefined) { this.state.baselineCoverage = found.value; await this.save(); this.post('covResult', { text: `No baseline yet — set this ${found.value}% as baseline. Re-run with coverage after your new tests and check again.` }); return; }
+        if (this.state.baselineCoverage === undefined) { this.state.baselineCoverage = found.value; await this.save(); const saved = await this.writeCoverageBaseline(folder, found.value); this.post('covResult', { text: `No baseline yet — set this ${found.value}% as baseline.${saved ? ` Saved to ${saved} for the CI coverage gate.` : ''} Re-run with coverage after your new tests and check again.` }); return; }
         const d = coverageDelta(this.state.baselineCoverage, found.value);
         this.post('covResult', { text: `Baseline ${this.state.baselineCoverage}% → now ${found.value}% (delta ${d.delta >= 0 ? '+' : ''}${d.delta}%). ${d.improved ? 'Coverage improved — keep the new tests.' : 'No coverage improvement — review whether to keep the new tests; AITestNova does not delete them automatically.'}` });
         return;
@@ -548,11 +604,15 @@ async function saveGeneratedToTestFile(): Promise<void> {
 }
 
 async function recordSnapshots(doc: vscode.TextDocument, fns: { name: string; params: string[] }[]): Promise<void> {
+  await recordSnapshotsForFile(doc.fileName, fns);
+}
+
+async function recordSnapshotsForFile(fileName: string, fns: { name: string; params: string[] }[]): Promise<void> {
   if (!extContext) { return; }
   const state = await currentState();
   const existing = state.testSnapshots ?? [];
   for (const fn of fns) {
-    const snap: TestSnapshot = { sourceFile: doc.fileName, functionName: fn.name, params: fn.params, testFile: testFileName(doc.fileName, languageFromFile(doc.fileName)), at: new Date().toISOString() };
+    const snap: TestSnapshot = { sourceFile: fileName, functionName: fn.name, params: fn.params, testFile: testFileName(fileName, languageFromFile(fileName)), at: new Date().toISOString() };
     const idx = existing.findIndex((s) => s.sourceFile === snap.sourceFile && s.functionName === snap.functionName);
     if (idx >= 0) { existing[idx] = snap; } else { existing.push(snap); }
   }
@@ -799,6 +859,130 @@ async function updateSnapshots(): Promise<void> {
   }
 }
 
+
+// ---- Generate tests from git diff (0.4.6) ----
+// Only the functions changed in the current branch: committed branch
+// changes (against the merge-base with the default branch), staged
+// and unstaged edits, and untracked files. Each changed file gets
+// one generated test document covering only its changed functions —
+// AI first with a diff-scoped prompt, template fallback — through
+// the same review-then-save flow as every other generation. Files
+// with no changed function (imports/config only, test files,
+// unsupported types) are named in the output channel, not silently
+// skipped and never dressed up as generated.
+async function gitText(cwd: string, args: string[]): Promise<string> {
+  const res = await execFileAsync('git', args, { cwd, timeout: 30000, maxBuffer: 10 * 1024 * 1024 });
+  return String(res.stdout);
+}
+
+async function generateTestsFromGitDiff(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!folder) { vscode.window.showWarningMessage('AITestNova: open a workspace folder first.'); return; }
+  const out = vscode.window.createOutputChannel('AITestNova Git Diff Tests');
+  out.show();
+  let root: string;
+  try { root = (await gitText(folder, ['rev-parse', '--show-toplevel'])).trim(); }
+  catch (e) {
+    vscode.window.showWarningMessage(`AITestNova: could not read git in this folder — ${e instanceof Error ? e.message.split('\n')[0] : String(e)} (is this a git repo?)`);
+    return;
+  }
+  const head = (await gitText(root, ['rev-parse', 'HEAD']).catch(() => '')).trim();
+  const branch = (await gitText(root, ['branch', '--show-current']).catch(() => '')).trim();
+  // Base = merge-base with the default branch, so committed branch
+  // work counts, not just uncommitted edits. No separate base (on
+  // the default branch, or no remote) means compare with HEAD.
+  let base = 'HEAD';
+  let baseLabel = 'HEAD (uncommitted changes only — no separate base branch found)';
+  const candidates: string[] = [];
+  const originHead = (await gitText(root, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']).catch(() => '')).trim();
+  for (const c of [originHead, 'origin/main', 'origin/master', 'main', 'master']) {
+    if (c && !candidates.includes(c)) { candidates.push(c); }
+  }
+  for (const candidate of candidates) {
+    const mergeBase = (await gitText(root, ['merge-base', 'HEAD', candidate]).catch(() => '')).trim();
+    if (mergeBase && head && mergeBase !== head) {
+      base = mergeBase;
+      baseLabel = `merge-base with ${candidate} (${mergeBase.slice(0, 7)})`;
+      break;
+    }
+  }
+  let diff = '';
+  try { diff = await gitText(root, ['diff', '--unified=0', '--no-color', '--find-renames', base, '--']); }
+  catch (e) {
+    vscode.window.showWarningMessage(`AITestNova: git diff failed — ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`);
+    return;
+  }
+  const byPath = new Map<string, ChangedFile>();
+  for (const f of parseUnifiedDiff(diff)) { byPath.set(f.path, f); }
+  // Untracked files are new code on this branch too: every line is a
+  // changed line.
+  const untracked = (await gitText(root, ['ls-files', '--others', '--exclude-standard', '-z']).catch(() => ''))
+    .split('\0').map((s) => s.trim()).filter(Boolean);
+  for (const rel of untracked) {
+    if (byPath.has(rel) || isTestFilePath(rel) || languageFromFile(rel) === 'unknown') { continue; }
+    try {
+      const text = fs.readFileSync(path.join(root, rel), 'utf8');
+      byPath.set(rel, { path: rel, changedLines: text.split('\n').map((_, i) => i), deleted: false, binary: false });
+    } catch { /* unreadable untracked file — skip it */ }
+  }
+  const changedFiles = [...byPath.values()];
+  if (!changedFiles.length) {
+    vscode.window.showInformationMessage(`AITestNova: no changes against ${baseLabel} — nothing to generate tests for.`);
+    return;
+  }
+  const plans: { plan: NonNullable<ReturnType<typeof planDiffFile>>; text: string; absPath: string }[] = [];
+  const skipped: string[] = [];
+  for (const file of changedFiles.slice(0, 50)) {
+    const absPath = path.join(root, file.path);
+    if (file.deleted) { skipped.push(`${file.path} (deleted)`); continue; }
+    if (file.binary) { skipped.push(`${file.path} (binary)`); continue; }
+    let text: string;
+    try { text = fs.readFileSync(absPath, 'utf8'); } catch { skipped.push(`${file.path} (could not be read)`); continue; }
+    const plan = planDiffFile(file, text);
+    if (!plan) { skipped.push(`${file.path} (${isTestFilePath(file.path) ? 'test file' : 'unsupported type'})`); continue; }
+    if (!plan.changed.length) { skipped.push(`${file.path} (changed lines are outside every function — imports/config only)`); continue; }
+    plans.push({ plan, text, absPath });
+  }
+  if (changedFiles.length > 50) { skipped.push(`…and ${changedFiles.length - 50} more changed file(s) beyond the 50-file limit`); }
+  if (!plans.length) {
+    out.appendLine(`Compared against ${baseLabel}${branch ? ` on branch ${branch}` : ''}. ${changedFiles.length} file(s) changed, but no changed function to test:\n- ${skipped.join('\n- ')}`);
+    vscode.window.showInformationMessage('AITestNova: files changed, but no changed function was found to generate tests for. See the "AITestNova Git Diff Tests" channel.');
+    return;
+  }
+  const javaFramework = vscode.workspace.getConfiguration('aitestnova').get<string>('javaFramework') || 'junit';
+  const framework = resolveTestFramework();
+  const maxFunctions = 30;
+  let generatedFunctions = 0;
+  let aiFailed = false;
+  const generatedFor: string[] = [];
+  for (const { plan, text, absPath } of plans) {
+    if (generatedFunctions >= maxFunctions) { skipped.push(`${plan.path} (beyond the ${maxFunctions}-function limit for one run)`); continue; }
+    const changed = plan.changed.slice(0, maxFunctions - generatedFunctions);
+    if (changed.length < plan.changed.length) {
+      skipped.push(`${plan.path}: ${plan.changed.length - changed.length} changed function(s) beyond the ${maxFunctions}-function limit`);
+    }
+    const ai = extContext ? await tryAIMulti(extContext, text, absPath, buildGitDiffPrompt(plan.path, text, changed)) : null;
+    if (ai && 'failed' in ai) { aiFailed = true; }
+    const content = ai && 'content' in ai
+      ? ai.content
+      : changed.map((c) => generateTestFor(
+        c.fn, absPath,
+        `Changed in the current branch at line(s) ${c.changedLines.map((l) => l + 1).join(', ')}. Cover the changed behaviour.`,
+        javaFramework, framework, text,
+      )).join('\n');
+    await openGenerated(content, testFileName(absPath, plan.language));
+    await recordSnapshotsForFile(absPath, changed.map((c) => c.fn));
+    generatedFunctions += changed.length;
+    generatedFor.push(`${plan.path}: ${changed.map((c) => c.fn.name).join(', ')}`);
+  }
+  out.appendLine(`Compared against ${baseLabel}${branch ? ` on branch ${branch}` : ''}.`);
+  out.appendLine(`Generated tests for ${generatedFunctions} changed function(s):\n- ${generatedFor.join('\n- ')}`);
+  if (skipped.length) { out.appendLine(`\nNot generated:\n- ${skipped.join('\n- ')}`); }
+  out.appendLine('\nEach generated test opened for review — save it to its test file when you are happy with it. Nothing was written to your test files automatically.');
+  if (aiFailed) { vscode.window.showWarningMessage('AITestNova: AI generation failed for at least one file — used the template for those.'); }
+  vscode.window.showInformationMessage(`AITestNova: tests for ${generatedFunctions} changed function(s) in ${generatedFor.length} file(s) ready — review each one, then save.`);
+}
+
 // ---- Run only the tests your change affects (0.4.5) ----
 // git status gives the changed files, mapChangedToTests finds
 // their tests, and the command runs in the form that runner
@@ -1026,13 +1210,35 @@ async function commitGeneratedTests(): Promise<void> {
 async function addCIWorkflow(): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (!folder) { vscode.window.showWarningMessage('AITestNova: open a workspace folder first.'); return; }
-  const target = path.join(folder, '.github', 'workflows', 'aitestnova.yml');
-  if (fs.existsSync(target)) { vscode.window.showWarningMessage('AITestNova: .github/workflows/aitestnova.yml already exists. Delete it first if you want to regenerate it.'); return; }
-  const files = fs.readdirSync(folder);
+  // The workflow and the baseline file belong at the repo root —
+  // that is where CI checks out and runs.
+  let root = folder;
+  try { root = (await gitText(folder, ['rev-parse', '--show-toplevel'])).trim() || folder; } catch { /* not a git repo */ }
+  const target = path.join(root, '.github', 'workflows', 'aitestnova.yml');
+  if (fs.existsSync(target)) {
+    const choice = await vscode.window.showWarningMessage('AITestNova: .github/workflows/aitestnova.yml already exists. Replace it with the current generated workflow (including the coverage gate)? Your edits to it will be lost.', 'Replace', 'Cancel');
+    if (choice !== 'Replace') { return; }
+  }
+  const files = fs.readdirSync(root);
   const testCommand = vscode.workspace.getConfiguration('aitestnova').get<string>('testCommand') || undefined;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, generateCIWorkflow(detectStack(files), testCommand));
-  vscode.window.showInformationMessage('AITestNova: CI workflow created at .github/workflows/aitestnova.yml — review it before committing.');
+  // Coverage gate (0.4.6): write the saved baseline into the repo so
+  // CI can compare against it. No baseline yet is fine — the gate
+  // step warns until one is set and committed.
+  const baseline = stateCache?.baselineCoverage;
+  let baselineNote = 'No coverage baseline is saved yet, so the gate will warn instead of failing — set one in the Coverage tab and commit .aitestnova/coverage-baseline.json to turn it on.';
+  if (baseline !== undefined) {
+    try {
+      const baselineTarget = path.join(root, COVERAGE_BASELINE_PATH);
+      fs.mkdirSync(path.dirname(baselineTarget), { recursive: true });
+      fs.writeFileSync(baselineTarget, coverageBaselineFile(baseline));
+      baselineNote = `Coverage gate baseline ${baseline}% written to ${COVERAGE_BASELINE_PATH} — commit it with the workflow.`;
+    } catch (e) {
+      baselineNote = `Could not write the baseline file (${e instanceof Error ? e.message.split('\n')[0] : String(e)}) — the gate will warn until ${COVERAGE_BASELINE_PATH} exists in the repo.`;
+    }
+  }
+  vscode.window.showInformationMessage(`AITestNova: CI workflow written to .github/workflows/aitestnova.yml — review it before committing. ${baselineNote}`);
 }
 
 async function createPRDescription(): Promise<void> {
@@ -1098,6 +1304,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('aitestnova.generateSnapshotTest', generateSnapshotForFunctionAtCursor),
     vscode.commands.registerCommand('aitestnova.updateSnapshots', updateSnapshots),
     vscode.commands.registerCommand('aitestnova.runAffectedTests', runAffectedTests),
+    vscode.commands.registerCommand('aitestnova.generateFromGitDiff', generateTestsFromGitDiff),
+    vscode.commands.registerCommand('aitestnova.exportHtmlReport', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'exportHtmlReport' }); }),
     vscode.commands.registerCommand('aitestnova.checkTestQuality', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'testQuality' }); }),
     vscode.commands.registerCommand('aitestnova.showPerFileCoverage', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'perFileCoverage' }); }),
     vscode.commands.registerCommand('aitestnova.importTests', importTests),

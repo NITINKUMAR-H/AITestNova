@@ -44,7 +44,9 @@
     "onCommand:aitestnova.generateSnapshotTest",
     "onCommand:aitestnova.updateSnapshots",
     "onCommand:aitestnova.runAffectedTests",
-    "onCommand:aitestnova.checkTestQuality"
+    "onCommand:aitestnova.checkTestQuality",
+    "onCommand:aitestnova.generateFromGitDiff",
+    "onCommand:aitestnova.exportHtmlReport"
   ],
   "author": "NitinKumar Hiremath",
   "categories": [
@@ -192,10 +194,23 @@
       {
         "command": "aitestnova.checkTestQuality",
         "title": "AITestNova: Check Test Quality"
+      },
+      {
+        "command": "aitestnova.generateFromGitDiff",
+        "title": "AITestNova: Generate Tests from Git Diff (Changed Functions Only)"
+      },
+      {
+        "command": "aitestnova.exportHtmlReport",
+        "title": "AITestNova: Export HTML Test Report"
       }
     ],
     "configuration": {
       "properties": {
+        "aitestnova.aiModels": {
+          "default": "",
+          "description": "Comma-separated models to try for test generation (max 3). The best-scoring output wins. Leave blank to use the single ollamaModel / openaiModel.",
+          "type": "string"
+        },
         "aitestnova.aiProvider": {
           "default": "template",
           "description": "Template needs no model. Ollama uses a local model. OpenAI uses an OpenAI-compatible API with a key saved in the OS keychain.",
@@ -204,31 +219,6 @@
             "ollama",
             "openai"
           ],
-          "type": "string"
-        },
-        "aitestnova.ollamaModel": {
-          "default": "qwen2.5-coder:7b",
-          "description": "Ollama model used for test generation.",
-          "type": "string"
-        },
-        "aitestnova.ollamaUrl": {
-          "default": "http://localhost:11434",
-          "description": "Ollama base URL.",
-          "type": "string"
-        },
-        "aitestnova.stabilityRuns": {
-          "default": 5,
-          "description": "How many times a recorded test is replayed in a stability check.",
-          "type": "number"
-        },
-        "aitestnova.openaiBaseUrl": {
-          "default": "https://api.openai.com/v1",
-          "description": "Base URL for the OpenAI-compatible provider.",
-          "type": "string"
-        },
-        "aitestnova.openaiModel": {
-          "default": "gpt-4o-mini",
-          "description": "Model for the OpenAI-compatible provider.",
           "type": "string"
         },
         "aitestnova.javaFramework": {
@@ -240,23 +230,44 @@
           ],
           "type": "string"
         },
-        "aitestnova.testCommand": {
-          "default": "",
-          "description": "Test command for unit stability runs. Leave blank to auto-detect (npm test, pytest, go test, mvn test).",
-          "type": "string"
-        },
-        "aitestnova.aiModels": {
-          "default": "",
-          "description": "Comma-separated models to try for test generation (max 3). The best-scoring output wins. Leave blank to use the single ollamaModel / openaiModel.",
-          "type": "string"
-        },
         "aitestnova.mutationLimit": {
           "default": 8,
           "description": "Maximum mutants to run for a mutation score. Each mutant temporarily swaps one operator in the file, runs the test command, then restores the file.",
           "type": "number"
         },
+        "aitestnova.ollamaModel": {
+          "default": "qwen2.5-coder:7b",
+          "description": "Ollama model used for test generation.",
+          "type": "string"
+        },
+        "aitestnova.ollamaUrl": {
+          "default": "http://localhost:11434",
+          "description": "Ollama base URL.",
+          "type": "string"
+        },
+        "aitestnova.openaiBaseUrl": {
+          "default": "https://api.openai.com/v1",
+          "description": "Base URL for the OpenAI-compatible provider.",
+          "type": "string"
+        },
+        "aitestnova.openaiModel": {
+          "default": "gpt-4o-mini",
+          "description": "Model for the OpenAI-compatible provider.",
+          "type": "string"
+        },
+        "aitestnova.stabilityRuns": {
+          "default": 5,
+          "description": "How many times a recorded test is replayed in a stability check.",
+          "type": "number"
+        },
+        "aitestnova.testCommand": {
+          "default": "",
+          "description": "Test command for unit stability runs. Leave blank to auto-detect (npm test, pytest, go test, mvn test).",
+          "type": "string"
+        },
         "aitestnova.testFramework": {
-          "type": "string",
+          "default": "auto",
+          "description": "JavaScript test runner for generated tests. 'auto' reads the project's package.json and config files (Vitest, Jest, Mocha, Jasmine, Node test runner), defaulting to Jest.",
           "enum": [
             "auto",
             "jest",
@@ -265,8 +276,7 @@
             "node",
             "jasmine"
           ],
-          "default": "auto",
-          "description": "JavaScript test runner for generated tests. 'auto' reads the project's package.json and config files (Vitest, Jest, Mocha, Jasmine, Node test runner), defaulting to Jest."
+          "type": "string"
         }
       },
       "title": "AITestNova"
@@ -323,7 +333,8 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "package": "vsce package"
+    "package": "vsce package",
+    "test": "tsc -p ./ && node test-046.js"
   },
-  "version": "0.4.5"
+  "version": "0.4.6"
 }

@@ -6,7 +6,7 @@
 **Generate unit tests, record and replay API calls with mocks, run test suites, check coverage, and see a local dashboard — in Antigravity. Multi-model test generation, stability checks, and CI workflow included.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-aitestnova.aitestnova-0d9488?style=for-the-badge)](https://open-vsx.org/extension/aitestnova/aitestnova)
-[![Version](https://img.shields.io/badge/Version-v0.4.5-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/AITestNova)
+[![Version](https://img.shields.io/badge/Version-v0.4.6-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/AITestNova)
 [![Downloads](https://img.shields.io/badge/Downloads-362-10b981?style=for-the-badge)](https://open-vsx.org/extension/aitestnova/aitestnova)
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=for-the-badge)](LICENSE)
 
@@ -24,7 +24,7 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.aitestnova` (this build) — live on Open VSX as `aitestnova.aitestnova` |
-| **Version** | 0.4.5 |
+| **Version** | 0.4.6 |
 | **Downloads** | 362 on Open VSX (4 Nov 2026) |
 | **Editor** | Antigravity |
 | **Models** | Template (no model), local Ollama, or OpenAI-compatible — your choice |
@@ -35,7 +35,7 @@
 
 ## ⬇️ Install in Antigravity
 
-1. Extensions → … → Install from VSIX → choose `aitestnova-antigravity-0.4.5.vsix`
+1. Extensions → … → Install from VSIX → choose `aitestnova-antigravity-0.4.6.vsix`
 2. Reload Antigravity, then click the AITestNova icon in the activity bar.
 3. Open a code file and click “AITestNova: Generate test” above a function, or open the Record & Replay tab.
 
@@ -47,6 +47,7 @@ If you installed an earlier AITestNova build, uninstall it first when you change
 
 - **Per function:** a “AITestNova: Generate test” button above each function in JavaScript/TypeScript, Python, Java, Go, C, C++, C#, Rust, Ruby, PHP, Kotlin, and Swift.
 - **Per file:** Command Palette → “AITestNova: Generate Tests for This File”.
+- **From git diff (0.4.6):** Command Palette → “AITestNova: Generate Tests from Git Diff (Changed Functions Only)” (or the Unit Tests tab button). It compares your branch with the merge-base of the default branch — committed branch work, staged and unstaged edits, and untracked files — and generates tests only for the functions that changed, one review document per changed file. Changed lines outside every function (imports, config) and skipped files are named in the output channel, not hidden.
 - **From a comment or spec:** select a comment/spec in a code file, then Command Palette → “AITestNova: Generate Tests from Selected Comment/Spec”. Case names come from your spec lines; the target is the first `code` name in the spec, or “target” for you to replace.
 - **Extra cases:** type an extra case in the panel (“also test empty input”) and it is added to the next generation.
 - **Review first:** generated tests open in the editor. Nothing is saved until you save it. Template tests are starting points, not proof — review them, mock dependencies, and adjust assertions before committing.
@@ -73,7 +74,8 @@ If you installed an earlier AITestNova build, uninstall it first when you change
 ### Coverage, dashboard, and stability
 
 - **Coverage:** AITestNova reads coverage files your test runner already made (Cobertura XML, Jest coverage JSON). It never invents a coverage number. Run your tests with coverage first, for example `jest --coverage` or `pytest --cov`.
-- **Baseline + delta:** in the Coverage tab, “Set as baseline”, then re-run with coverage and “Check coverage delta”. If coverage did not improve, it warns you. It does not delete tests automatically, because per-test coverage attribution needs your runner's data.
+- **Baseline + delta:** in the Coverage tab, “Set as baseline”, then re-run with coverage and “Check coverage delta”. If coverage did not improve, it warns you. It does not delete tests automatically, because per-test coverage attribution needs your runner's data. Setting a baseline also writes `.aitestnova/coverage-baseline.json` in your repo — commit it so the CI coverage gate can read it.
+- **HTML report export (0.4.6):** Dashboard tab → “Export HTML report (shareable)” (or Command Palette → “AITestNova: Export HTML Test Report”) saves one self-contained HTML file — replay history, coverage reads, stability runs, flaky/quarantined tests, mutation scores, suites and the recorded test list. No scripts, no external resources, and recorded headers/bodies are never included, so it is safe to share for a submission or demo.
 - **JS/TS per file (0.4.0):** in the Health tab, “JS/TS coverage per file” reads `coverage/coverage-final.json` and lists each file's % with its uncovered lines, worst file first. Go projects keep the overall % from `coverage.out` in the Coverage tab.
 - **Targeted generation (0.4.1):** two Command Palette commands aim generation at a gap instead of the whole file. “AITestNova: Generate Tests for Uncovered Lines” reads the uncovered lines for the open file from `coverage/coverage-final.json` (JS/TS) or `coverage/coverage.out` (Go) and asks the model — or the template, if the provider is `template` — for tests that execute exactly those lines. “AITestNova: Generate Tests to Kill Surviving Mutants” generates, for each mutant the last mutation run recorded as survived, a test that passes on the original code and fails on the mutant. Both use your configured provider/models (up to 3 models, best-scoring output wins) and save through the same “review then save” flow as other generated tests. If there is no coverage data, the file is fully covered, or no survived mutants are recorded, they say so in a plain message instead of failing.
 - **Dashboard (local only):** the Dashboard tab shows recorded tests, suites, total replay pass rate, and the last 5 replays, coverage reads, and unit stability runs. The last 20 of each are kept. No cloud, no telemetry.
@@ -81,7 +83,7 @@ If you installed an earlier AITestNova build, uninstall it first when you change
 
 ### CI and pull requests — local only
 
-- **CI workflow:** Command Palette → “AITestNova: Add CI Workflow” (or the button in the Coverage tab) writes `.github/workflows/aitestnova.yml` for your detected stack (Node, Python, Go, or Java). Review it before committing. It refuses to overwrite an existing file. From 0.4.0 the workflow also uploads coverage as an artifact, can be run by hand, and uses your `aitestnova.testCommand` when set.
+- **CI workflow + coverage gate:** Command Palette → “AITestNova: Add CI Workflow” (or the button in the Coverage tab) writes `.github/workflows/aitestnova.yml` for your detected stack (Node, Python, Go, or Java). Review it before committing; regenerating asks before replacing an existing file. The workflow uploads coverage as an artifact, can be run by hand, uses your `aitestnova.testCommand` when set, and from 0.4.6 runs a **coverage gate**: the check fails when coverage drops below the saved baseline in `.aitestnova/coverage-baseline.json`. With no baseline file (or no readable coverage output) the gate warns loudly instead of pretending to pass — set a baseline in the Coverage tab and commit the baseline file to turn it on.
 - **Commit tests:** “AITestNova: Commit Generated Tests (Local Git)” stages and commits a saved test file in your repo. Push is NOT done automatically.
 - **PR description:** “AITestNova: Create PR Description” writes `aitestnova-pr.md` with replay and coverage summary to paste into a pull request.
 
@@ -172,6 +174,13 @@ This release makes every feature handle real-world code instead of only the happ
 - **Honest failures:** an unknown stack no longer gets a guessed `npm test` command — mutation and unit stability ask you to set `aitestnova.testCommand` instead; a broken coverage file is reported as broken, not as "no coverage file"; a failed export reports its error instead of failing silently; an imported test with a bad method, missing URL, or non-numeric status is skipped and counted.
 
 Still honestly not covered: the parser is pattern-based, not a full AST, so deeply unusual syntax (macros, exotic decorators, heavily nested generics) can still be missed — in that case generation says "no functions found" rather than inventing one. Mutation is operator-only; it does not delete statements or swap return values. Everything else from earlier versions (no eBPF capture, no cloud dashboard) still applies.
+
+## What's new in 0.4.6
+
+- **Generate tests from git diff:** "AITestNova: Generate Tests from Git Diff (Changed Functions Only)" compares the current branch with the merge-base of the default branch — committed branch changes, staged/unstaged edits and untracked files — and generates tests only for the functions that changed (innermost function wins for nested code). One review document per changed file, AI first with a diff-scoped prompt, template fallback, same review-then-save flow. Files with no changed function are named in the output channel.
+- **Coverage gate in CI:** the generated workflow now fails the check when coverage drops below the saved baseline. Setting a baseline writes `.aitestnova/coverage-baseline.json` into the repo (commit it); the gate reads Jest/Istanbul, coverage.py, Cobertura, JaCoCo and Go coverprofile output. No baseline or no readable coverage output is a loud warning, never an invented pass. Regenerating the workflow now asks before replacing an existing one.
+- **Shareable HTML test report:** "AITestNova: Export HTML Test Report" (Dashboard tab button too) exports one self-contained HTML file with replay/coverage/stability history, flaky and quarantined tests, mutation scores, suites and the recorded test list. No scripts or external resources; recorded headers and bodies are excluded so the file is safe to share.
+- **Changelog filled in:** entries for 0.4.2–0.4.6 added (the published changelog stopped at 0.4.1).
 
 ## What's new in 0.4.5
 
