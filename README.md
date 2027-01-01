@@ -6,11 +6,11 @@
 **Generate unit tests, record and replay API calls with mocks, run test suites, check coverage, and see a local dashboard — in Antigravity. Multi-model test generation, stability checks, and CI workflow included.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-aitestnova.aitestnova-0d9488?style=for-the-badge)](https://open-vsx.org/extension/aitestnova/aitestnova)
-[![Version](https://img.shields.io/badge/Version-v0.4.6-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/AITestNova)
+[![Version](https://img.shields.io/badge/Version-v0.4.7-8b5cf6?style=for-the-badge)](https://github.com/NITINKUMAR-H/AITestNova)
 [![Downloads](https://img.shields.io/badge/Downloads-362-10b981?style=for-the-badge)](https://open-vsx.org/extension/aitestnova/aitestnova)
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=for-the-badge)](LICENSE)
 
-**Published: 27 December 2026 (version 0.4.6, Open VSX) · MIT License © 2026 NitinKumar Hiremath**
+**Version 0.4.7 · MIT License © 2026 NitinKumar Hiremath**
 
 [⬇️ Install](#-install-in-antigravity) •
 [✨ What it does](#-what-it-does) •
@@ -26,7 +26,7 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.aitestnova` (this build) — live on Open VSX as `aitestnova.aitestnova` |
-| **Version** | 0.4.6 |
+| **Version** | 0.4.7 |
 | **Downloads** | 362 on Open VSX (4 Nov 2026) |
 | **Editor** | Antigravity |
 | **Models** | Template (no model), local Ollama, or OpenAI-compatible — your choice |
@@ -37,7 +37,7 @@
 
 ## ⬇️ Install in Antigravity
 
-1. Extensions → … → Install from VSIX → choose `aitestnova-antigravity-0.4.6.vsix`
+1. Extensions → … → Install from VSIX → choose `aitestnova-antigravity-0.4.7.vsix`
 2. Reload Antigravity, then click the AITestNova icon in the activity bar.
 3. Open a code file and click “AITestNova: Generate test” above a function, or open the Record & Replay tab.
 
@@ -176,6 +176,13 @@ This release makes every feature handle real-world code instead of only the happ
 - **Honest failures:** an unknown stack no longer gets a guessed `npm test` command — mutation and unit stability ask you to set `aitestnova.testCommand` instead; a broken coverage file is reported as broken, not as "no coverage file"; a failed export reports its error instead of failing silently; an imported test with a bad method, missing URL, or non-numeric status is skipped and counted.
 
 Still honestly not covered: the parser is pattern-based, not a full AST, so deeply unusual syntax (macros, exotic decorators, heavily nested generics) can still be missed — in that case generation says "no functions found" rather than inventing one. Mutation is operator-only; it does not delete statements or swap return values. Everything else from earlier versions (no eBPF capture, no cloud dashboard) still applies.
+
+## What's new in 0.4.7
+
+- **Boundary value tests:** "AITestNova: Generate Boundary Value Tests" (Unit Tests tab button too) reads the boundaries from comparisons in the function body — `age < 0`, `score > 100`, `percent >= 1 && percent <= 10` — and generates tests at edge−1, edge and edge+1, where off-by-one bugs live. Values on the invalid side of a throwing guard assert a throw; every other value asserts a defined result with a TODO to tighten it to the exact expected value. Name-based defaults (a percentage is 0–100) are only added when the body already bounds that parameter, and are labelled as assumed. No comparison in the body means no boundary tests — the command says so instead of inventing numbers. JavaScript/TypeScript and Python.
+- **Dead test detection:** "AITestNova: Check for Dead Tests" (Health tab button too) scans your test files for imports of functions that no longer exist in your source files — deleted or renamed — and names the test file, the missing function and the tests using it. Describe blocks named after a missing function are reported separately as possible. Imports from packages are never flagged, only your own modules, and nothing is deleted.
+- **Slow test check:** "AITestNova: Check Slow Tests" (Health tab button too) runs your test command, reads the per-test durations the runner printed (node:test, Jest/Vitest verbose, Mocha, pytest --durations), and compares them with a saved baseline. The first run sets the baseline; later runs flag tests that got more than twice as slow and over 500 ms, with baseline vs now. The baseline only ratchets down, so a slowdown stays flagged until the test is fast again.
+- **Watch mode:** "AITestNova: Toggle Watch Mode" (Health tab button shows ON/OFF, off by default) runs only the affected tests each time you save a source file — the same mapping as "Run Only Affected Tests", debounced, never two runs at once, saves in node_modules/.git ignored. If your runner takes no file arguments AITestNova knows, watch mode says so instead of running the full suite on every save.
 
 ## What's new in 0.4.6
 

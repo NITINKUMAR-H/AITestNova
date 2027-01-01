@@ -19,6 +19,9 @@ import { buildRegressionPrompt, generateRegressionTest, parseStackTrace } from '
 import { detectTestSmells, formatQualityReport, scoreTestQuality } from './quality';
 import { generateSnapshotTest, snapshotTestBlockers } from './snapshot';
 import { buildAffectedTestCommand, mapChangedToTests, parseGitChangedFiles } from './affected';
+import { generateBoundaryTests, inferBounds } from './boundary';
+import { findDeadTests, formatDeadTestReport, WorkspaceFile } from './deadtest';
+import { compareDurations, formatSlowTestReport, parseTestDurations, updatedBaseline } from './slowtest';
 import { escapeHtml } from './textutil';
 
 interface State { recorded: RecordedTest[]; extraPrompt: string; baselineCoverage?: number; lastCoverage?: number; lastReplay?: { pass: number; total: number; at: string }; normalizeVolatile?: boolean; suites?: ApiSuite[]; replayHistory?: { at: string; pass: number; total: number }[]; coverageHistory?: { at: string; value: number; rel: string }[]; stabilityHistory?: { at: string; pass: number; total: number }[]; testSnapshots?: TestSnapshot[]; flakyStats?: Record<string, FlakyStat>; quarantinedIds?: string[]; mutationHistory?: { at: string; file: string; score: number | null; killed: number; survived: number; unknown: number }[]; survivedMutants?: { file: string; mutants: Mutant[]; at: string }[]; }
@@ -335,6 +338,84 @@ class AITestNovaProvider implements vscode.WebviewViewProvider {
     const score = scoreTestQuality(tests, smells);
     this.healthText(formatQualityReport(path.basename(doc.fileName), tests, smells, score));
   }
+  // Dead test detection (0.4.7): scan the workspace's test files
+  // and source files (bounded, node_modules excluded) and report
+  // tests importing functions that no longer exist. Read-only —
+  // nothing is deleted or edited.
+  private async checkDeadTests(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!folder) { this.healthText('Dead test check: open a workspace folder first.'); return; }
+    const readBounded = (uris: vscode.Uri[]): WorkspaceFile[] => {
+      const out: WorkspaceFile[] = [];
+      for (const u of uris) {
+        try {
+          if (fs.statSync(u.fsPath).size > 512 * 1024) { continue; }
+          out.push({ path: path.relative(folder, u.fsPath), text: fs.readFileSync(u.fsPath, 'utf8'), language: languageFromFile(u.fsPath) });
+        } catch { /* unreadable file — skip it, do not fail the check */ }
+      }
+      return out;
+    };
+    const testUris = await findKnownTestFileUris();
+    const sourceUris = await vscode.workspace.findFiles('**/*.{ts,tsx,js,jsx,mjs,cjs,py,java,kt,go,rb,php,cs,rs,swift,c,cpp}', '**/{node_modules,.git,coverage,out,dist}/**', 300);
+    const testFiles = readBounded(testUris);
+    const testPaths = new Set(testFiles.map((t) => t.path));
+    const sourceFiles = readBounded(sourceUris).filter((s) => !testPaths.has(s.path) && !isTestFilePath(s.path));
+    if (!testFiles.length) {
+      this.healthText('Dead test check: no test files found in this workspace (looked for .test./.spec. files, test_*.py, *Test.java/kt/php, *_test.go/rb, *Tests.cs/swift). Nothing to check.');
+      return;
+    }
+    const result = findDeadTests(testFiles, sourceFiles);
+    this.healthText(formatDeadTestReport(result));
+    vscode.window.showInformationMessage(result.dead.length
+      ? `AITestNova dead test check: ${result.dead.length} dead reference(s) found. See the Health tab / output channel.`
+      : 'AITestNova dead test check: no dead tests found.');
+  }
+  // Slow test check (0.4.7): run the test command once, read the
+  // per-test durations the runner printed, and compare with the
+  // baseline in globalState. First run sets the baseline. The
+  // baseline only ratchets down, so a slowdown stays flagged until
+  // the test is fast again.
+  private async checkSlowTests(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!folder) { this.healthText('Slow test check: open a workspace folder first.'); return; }
+    const cmd = await detectTestCommand(folder);
+    if (!cmd) { this.healthText('Slow test check: no test command detected for this folder and none is set. Set one in Settings → AITestNova: Test Command, then re-run.'); return; }
+    // Plain pytest/jest/vitest print no per-test durations without
+    // a flag; add it for those exact shapes and say so. A wrapped
+    // command (npm test) is run exactly as configured.
+    let runCmd = cmd;
+    let note = '';
+    if (/^pytest(\s|$)/.test(cmd) && !cmd.includes('--durations')) { runCmd = `${cmd} --durations=0`; note = ' (added --durations=0 so pytest prints per-test times)'; }
+    else if (/^(npx\s+)?(jest|vitest)(\s|$)/.test(cmd) && !cmd.includes('--verbose')) { runCmd = `${cmd} --verbose`; note = ' (added --verbose so per-test times are printed)'; }
+    this.healthText(`Slow test check: running ${runCmd}${note}…`);
+    let output = '';
+    let runFailed = false;
+    try {
+      const res = await execAsync(runCmd, { cwd: folder, timeout: 180000, maxBuffer: 10 * 1024 * 1024 });
+      output = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    } catch (e) {
+      const err = e as { stdout?: string; stderr?: string; message?: string };
+      output = `${err.stdout ?? ''}\n${err.stderr ?? ''}`;
+      runFailed = true;
+    }
+    const durations = parseTestDurations(output);
+    if (!durations.length) {
+      this.healthText(`Slow test check: the run finished${runFailed ? ' with failures' : ''}, but no per-test durations could be read from its output, so no baseline was set and nothing was compared.\n\nAITestNova reads durations from node:test, Jest/Vitest verbose, Mocha spec and pytest --durations output. If your runner is wrapped (e.g. npm test), make sure it prints per-test times — for Jest that is --verbose, for pytest --durations=0.`);
+      return;
+    }
+    const baseline = this.context.globalState.get<Record<string, number>>('aitestnova.durationBaseline');
+    if (!baseline || !Object.keys(baseline).length) {
+      await this.context.globalState.update('aitestnova.durationBaseline', updatedBaseline({}, durations));
+      this.healthText(formatSlowTestReport(durations, null, true) + (runFailed ? '\n\nNote: the test run itself had failures — durations were still recorded for the tests that ran.' : ''));
+      return;
+    }
+    const comparison = compareDurations(baseline, durations);
+    await this.context.globalState.update('aitestnova.durationBaseline', updatedBaseline(baseline, durations));
+    this.healthText(formatSlowTestReport(durations, comparison, false) + (runFailed ? '\n\nNote: the test run itself had failures — durations were still compared for the tests that ran.' : ''));
+    vscode.window.showInformationMessage(comparison.slow.length
+      ? `AITestNova slow test check: ${comparison.slow.length} test(s) got more than twice as slow. See the Health tab / output channel.`
+      : 'AITestNova slow test check: no test got more than twice as slow.');
+  }
   // The CI coverage gate reads the baseline from the repo, so setting
   // a baseline also writes .aitestnova/coverage-baseline.json at the
   // git root (or workspace root when there is no repo). Returns the
@@ -406,6 +487,10 @@ class AITestNovaProvider implements vscode.WebviewViewProvider {
     if (m.type === 'generateSnapshot') { await generateSnapshotForFunctionAtCursor(); return; }
     if (m.type === 'updateSnapshots') { await updateSnapshots(); return; }
     if (m.type === 'testQuality') { await this.checkTestQuality(); return; }
+    if (m.type === 'generateBoundary') { await generateBoundaryForFunctionAtCursor(); return; }
+    if (m.type === 'deadTests') { await this.checkDeadTests(); return; }
+    if (m.type === 'slowTests') { await this.checkSlowTests(); return; }
+    if (m.type === 'toggleWatch') { toggleWatchMode(); return; }
     if (m.type === 'runAffected') { await runAffectedTests(); return; }
     if (m.type === 'generateFromGitDiff') { await generateTestsFromGitDiff(); return; }
     if (m.type === 'exportHtmlReport') { await this.exportHtmlReport(); return; }
@@ -836,6 +921,33 @@ async function generateSnapshotForFunctionAtCursor(): Promise<void> {
   vscode.window.showInformationMessage(`AITestNova: snapshot test for ${fn.name} ready — the first run saves the golden snapshot. ${fw === 'jest' ? 'Update it with jest -u.' : fw === 'vitest' ? 'Update it with vitest run -u.' : 'Update it by re-running with UPDATE_SNAPSHOTS=1.'} Review it, then save it.`);
 }
 
+// ---- Boundary value tests (0.4.7) ----
+// Bounds are read from comparisons in the function body. When none
+// can be read, the command says so instead of inventing numbers.
+async function generateBoundaryForFunctionAtCursor(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) { vscode.window.showWarningMessage('AITestNova: open a code file first.'); return; }
+  const doc = editor.document; const lang = languageFromFile(doc.fileName);
+  if (lang !== 'javascript' && lang !== 'python') {
+    vscode.window.showInformationMessage(`AITestNova: boundary value tests are supported for JavaScript/TypeScript and Python for now — this file is ${lang === 'unknown' ? 'an unsupported type' : lang}.`);
+    return;
+  }
+  const fns = parseFunctions(doc.getText(), lang);
+  if (!fns.length) { vscode.window.showWarningMessage('AITestNova: no functions found in this file.'); return; }
+  const line = editor.selection.active.line;
+  const fn = [...fns].sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line))[0];
+  const bounds = inferBounds(fn, doc.getText(), lang);
+  if (!bounds.length) {
+    vscode.window.showInformationMessage(`AITestNova: no boundary found in ${fn.name} — its body has no comparison between a parameter and a number (like age < 0 or score > 100), so there is no boundary to probe and AITestNova will not invent one.`);
+    return;
+  }
+  const content = generateBoundaryTests(fn, doc.getText(), doc.fileName, lang, resolveTestFramework());
+  if (!content) { vscode.window.showInformationMessage(`AITestNova: no boundary tests for ${fn.name} — the boundaries could not be turned into tests.`); return; }
+  await openGenerated(content, testFileName(doc.fileName, lang));
+  await recordSnapshots(doc, [fn]);
+  vscode.window.showInformationMessage(`AITestNova: boundary value tests for ${fn.name} ready — ${bounds.length} boundar${bounds.length === 1 ? 'y' : 'ies'} read from the function body. Review them, then save.`);
+}
+
 // Re-run the test command with UPDATE_SNAPSHOTS=1 so the snapshot
 // tests rewrite their golden files instead of comparing. Only the
 // snapshot tests act on the variable — every other test runs
@@ -991,6 +1103,21 @@ async function generateTestsFromGitDiff(): Promise<void> {
 // runner takes no file arguments AITestNova knows — that the full
 // suite ran instead, so the result is never dressed up as scoped
 // when it was not.
+// The test files AITestNova knows how to find, bounded so a huge
+// workspace cannot hang a check. Shared by run-affected, dead-test
+// detection and watch mode.
+async function findKnownTestFileUris(): Promise<vscode.Uri[]> {
+  const found = await Promise.all([
+    vscode.workspace.findFiles('**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/test_*.py', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/*Test.{java,kt,php}', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/*_test.{go,rb}', '**/node_modules/**', 200),
+    vscode.workspace.findFiles('**/*Tests.{cs,swift}', '**/node_modules/**', 200),
+  ]);
+  const seen = new Set<string>();
+  return found.flat().filter((u) => (seen.has(u.fsPath) ? false : (seen.add(u.fsPath), true)));
+}
+
 async function runAffectedTests(): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (!folder) { vscode.window.showWarningMessage('AITestNova: open a workspace folder first.'); return; }
@@ -1009,14 +1136,7 @@ async function runAffectedTests(): Promise<void> {
     vscode.window.showInformationMessage('AITestNova: nothing changed in git — no affected tests to run.');
     return;
   }
-  const found = await Promise.all([
-    vscode.workspace.findFiles('**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}', '**/node_modules/**', 200),
-    vscode.workspace.findFiles('**/test_*.py', '**/node_modules/**', 200),
-    vscode.workspace.findFiles('**/*Test.{java,kt,php}', '**/node_modules/**', 200),
-    vscode.workspace.findFiles('**/*_test.{go,rb}', '**/node_modules/**', 200),
-    vscode.workspace.findFiles('**/*Tests.{cs,swift}', '**/node_modules/**', 200),
-  ]);
-  const knownTests = [...new Set(found.flat().map((u) => path.relative(folder, u.fsPath)))];
+  const knownTests = (await findKnownTestFileUris()).map((u) => path.relative(folder, u.fsPath));
   const mapping = mapChangedToTests(
     changed,
     () => knownTests,
@@ -1045,6 +1165,100 @@ async function runAffectedTests(): Promise<void> {
     const err = e as { stdout?: string; stderr?: string; message?: string };
     out.appendLine(`\nAffected tests: FAIL\n${err.stdout ?? ''}\n${err.stderr ?? ''}`.slice(0, 4000));
     vscode.window.showWarningMessage('AITestNova: affected tests failed — see the "AITestNova Affected Tests" channel.');
+  }
+}
+
+// ---- Watch mode (0.4.7) ----
+// Off by default. When on, saving a source file runs only the
+// tests that file affects (the same mapping as Run Only Affected
+// Tests), debounced so a burst of saves is one run. Saves inside
+// node_modules/.git are ignored, and a save during a run is queued
+// — never two watch runs at once. When the runner takes no file
+// arguments AITestNova knows, watch mode says so and does not run
+// the full suite on every save.
+let watchOn = false;
+let watchRunning = false;
+let watchQueued: string[] = [];
+let watchTimer: ReturnType<typeof setTimeout> | undefined;
+let watchChannel: vscode.OutputChannel | undefined;
+
+function watchOut(): vscode.OutputChannel {
+  if (!watchChannel) { watchChannel = vscode.window.createOutputChannel('AITestNova Watch'); }
+  return watchChannel;
+}
+
+function toggleWatchMode(): void {
+  watchOn = !watchOn;
+  if (!watchOn && watchTimer) { clearTimeout(watchTimer); watchTimer = undefined; watchQueued = []; }
+  providerRef?.post('watchState', { on: watchOn });
+  watchOut().appendLine(watchOn
+    ? 'Watch mode ON — saving a source file runs only its affected tests.'
+    : 'Watch mode OFF.');
+  vscode.window.showInformationMessage(watchOn
+    ? 'AITestNova: watch mode on — saving a source file runs only its affected tests. See the "AITestNova Watch" channel.'
+    : 'AITestNova: watch mode off.');
+}
+
+function onWatchSave(doc: vscode.TextDocument): void {
+  if (!watchOn) { return; }
+  const file = doc.uri.fsPath;
+  if (/(^|\/)(node_modules|\.git)(\/|$)/.test(file.replace(/\\/g, '/'))) { return; }
+  if (languageFromFile(file) === 'unknown' && !isTestFilePath(file)) { return; }
+  if (!watchQueued.includes(file)) { watchQueued.push(file); }
+  if (watchTimer) { clearTimeout(watchTimer); }
+  watchTimer = setTimeout(() => { watchTimer = undefined; void runWatchQueue(); }, 1000);
+}
+
+async function runWatchQueue(): Promise<void> {
+  if (!watchOn || !watchQueued.length) { return; }
+  if (watchRunning) {
+    watchOut().appendLine('Watch: a run is already going — queued saves will run right after it.');
+    return;
+  }
+  const saved = watchQueued;
+  watchQueued = [];
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!folder) { return; }
+  watchRunning = true;
+  try {
+    const changed = saved.map((f) => path.relative(folder, f)).filter((p) => !p.startsWith('..'));
+    if (!changed.length) { return; }
+    const knownTests = (await findKnownTestFileUris()).map((u) => path.relative(folder, u.fsPath));
+    const mapping = mapChangedToTests(
+      changed,
+      () => knownTests,
+      (p) => fs.existsSync(path.join(folder, p)),
+      (p) => fs.readFileSync(path.join(folder, p), 'utf8'),
+      (p) => languageFromFile(p),
+    );
+    const out = watchOut();
+    if (!mapping.testFiles.length) {
+      out.appendLine(`Watch: saved ${changed.join(', ')} — no affected test found, nothing ran.${mapping.unmatched.length ? ` No test for: ${mapping.unmatched.join(', ')}.` : ''}`);
+      return;
+    }
+    const cmd = await detectTestCommand(folder);
+    if (!cmd) {
+      out.appendLine('Watch: no test command detected and none is set — set one in Settings → AITestNova: Test Command. Nothing ran.');
+      return;
+    }
+    const scoped = buildAffectedTestCommand(cmd, mapping.testFiles);
+    if (!scoped) {
+      out.appendLine(`Watch: saved ${changed.join(', ')} — the test command (${cmd}) takes no file arguments AITestNova knows, so watch mode did not run the full suite. Use "Run Only Affected Tests" for a manual run.`);
+      return;
+    }
+    out.appendLine(`\nWatch: saved ${changed.join(', ')} → running ${mapping.testFiles.join(', ')}`);
+    out.appendLine(`Running: ${scoped.command} (${scoped.note})`);
+    try {
+      await execAsync(scoped.command, { cwd: folder, timeout: 120000 });
+      out.appendLine('Watch: PASS');
+    } catch (e) {
+      const err = e as { stdout?: string; stderr?: string };
+      out.appendLine(`Watch: FAIL\n${err.stdout ?? ''}\n${err.stderr ?? ''}`.slice(0, 4000));
+      out.show();
+    }
+  } finally {
+    watchRunning = false;
+    if (watchOn && watchQueued.length) { void runWatchQueue(); }
   }
 }
 
@@ -1307,6 +1521,11 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('aitestnova.generateFromGitDiff', generateTestsFromGitDiff),
     vscode.commands.registerCommand('aitestnova.exportHtmlReport', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'exportHtmlReport' }); }),
     vscode.commands.registerCommand('aitestnova.checkTestQuality', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'testQuality' }); }),
+    vscode.commands.registerCommand('aitestnova.generateBoundaryTests', generateBoundaryForFunctionAtCursor),
+    vscode.commands.registerCommand('aitestnova.checkDeadTests', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'deadTests' }); }),
+    vscode.commands.registerCommand('aitestnova.checkSlowTests', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'slowTests' }); }),
+    vscode.commands.registerCommand('aitestnova.toggleWatchMode', toggleWatchMode),
+    vscode.workspace.onDidSaveTextDocument(onWatchSave),
     vscode.commands.registerCommand('aitestnova.showPerFileCoverage', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); await providerRef?.handle({ type: 'perFileCoverage' }); }),
     vscode.commands.registerCommand('aitestnova.importTests', importTests),
     vscode.commands.registerCommand('aitestnova.exportTests', async () => { await vscode.commands.executeCommand('aitestnova.main.focus'); }),
@@ -1321,4 +1540,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('aitestnova.addCIWorkflow', addCIWorkflow),
   );
 }
-export function deactivate(): void { /* nothing to clean up */ }
+export function deactivate(): void {
+  watchOn = false;
+  if (watchTimer) { clearTimeout(watchTimer); watchTimer = undefined; }
+}

@@ -46,7 +46,11 @@
     "onCommand:aitestnova.runAffectedTests",
     "onCommand:aitestnova.checkTestQuality",
     "onCommand:aitestnova.generateFromGitDiff",
-    "onCommand:aitestnova.exportHtmlReport"
+    "onCommand:aitestnova.exportHtmlReport",
+    "onCommand:aitestnova.generateBoundaryTests",
+    "onCommand:aitestnova.checkDeadTests",
+    "onCommand:aitestnova.checkSlowTests",
+    "onCommand:aitestnova.toggleWatchMode"
   ],
   "author": "NitinKumar Hiremath",
   "categories": [
@@ -202,6 +206,22 @@
       {
         "command": "aitestnova.exportHtmlReport",
         "title": "AITestNova: Export HTML Test Report"
+      },
+      {
+        "command": "aitestnova.generateBoundaryTests",
+        "title": "AITestNova: Generate Boundary Value Tests"
+      },
+      {
+        "command": "aitestnova.checkDeadTests",
+        "title": "AITestNova: Check for Dead Tests"
+      },
+      {
+        "command": "aitestnova.checkSlowTests",
+        "title": "AITestNova: Check Slow Tests"
+      },
+      {
+        "command": "aitestnova.toggleWatchMode",
+        "title": "AITestNova: Toggle Watch Mode (Run Affected Tests on Save)"
       }
     ],
     "configuration": {
@@ -329,12 +349,12 @@
   "publisher": "nitinkumarhiremath",
   "repository": {
     "type": "git",
-    "url": "https://github.com/1nc24cs146-cmyk/AITestNova"
+    "url": "https://github.com/NITINKUMAR-H/AITestNova"
   },
   "scripts": {
     "compile": "tsc -p ./",
     "package": "vsce package",
     "test": "tsc -p ./ && node test-046.js"
   },
-  "version": "0.4.6"
+  "version": "0.4.7"
 }
