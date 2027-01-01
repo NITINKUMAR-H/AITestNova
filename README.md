@@ -10,6 +10,8 @@
 [![Downloads](https://img.shields.io/badge/Downloads-362-10b981?style=for-the-badge)](https://open-vsx.org/extension/aitestnova/aitestnova)
 [![License](https://img.shields.io/badge/License-MIT-0f172a?style=for-the-badge)](LICENSE)
 
+**Published: 27 December 2026 (version 0.4.6, Open VSX) · MIT License © 2026 NitinKumar Hiremath**
+
 [⬇️ Install](#-install-in-antigravity) •
 [✨ What it does](#-what-it-does) •
 [⚙️ Settings](#-settings) •
